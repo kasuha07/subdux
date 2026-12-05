@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -83,10 +84,13 @@ func main() {
 
 	allowedOrigins := loadCORSOrigins(db)
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
+		Skipper: func(c echo.Context) bool {
+			return api.IsPublicMCPOAuthPath(c.Request().URL.Path)
+		},
 		AllowOrigins:  allowedOrigins,
 		AllowMethods:  []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
-		AllowHeaders:  []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, echo.HeaderAuthorization, "X-API-Key", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"},
-		ExposeHeaders: []string{"WWW-Authenticate", "MCP-Protocol-Version"},
+		AllowHeaders:  []string{echo.HeaderOrigin, echo.HeaderContentType, echo.HeaderAccept, echo.HeaderAuthorization, "X-API-Key", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Mcp-Session-Id", "Last-Event-ID"},
+		ExposeHeaders: []string{"WWW-Authenticate", "MCP-Protocol-Version", "Mcp-Session-Id"},
 	}))
 
 	taskMonitor := serviceutil.NewBackgroundTaskMonitor()
@@ -106,16 +110,13 @@ func main() {
 	}
 	setupSPA(e, distFS)
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
+	addr := resolveListenAddr(os.Getenv("BIND_HOST"), os.Getenv("PORT"))
 
-	server := newHTTPServer(":"+port, e)
+	server := newHTTPServer(addr, e)
 	serverErrors := make(chan error, 1)
 
 	go func() {
-		logging.Info("subdux starting", slog.String("port", port))
+		logging.Info("subdux starting", slog.String("addr", addr))
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErrors <- err
 		}
@@ -274,6 +275,15 @@ func normalizeOrigin(raw string) string {
 	}
 
 	return parsed.Scheme + "://" + parsed.Host
+}
+
+func resolveListenAddr(host, port string) string {
+	host = strings.TrimSpace(host)
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = "8080"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -65,6 +66,8 @@ func (s *Service) Issuer() (string, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/") || (u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname()))) {
 		return "", problem("temporarily_unavailable", "MCP OAuth requires an HTTPS site origin (HTTP loopback is allowed for development)")
 	}
+	// The issuer is an exact OAuth identity. Preserve an explicitly configured
+	// default port so existing clients keep the issuer they originally trusted.
 	return strings.ToLower(u.Scheme + "://" + u.Host), nil
 }
 
@@ -74,6 +77,73 @@ func (s *Service) Resource() (string, error) {
 		return "", err
 	}
 	return issuer + "/mcp", nil
+}
+
+func stripDefaultPort(scheme, host string) string {
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.ToLower(host)
+	}
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		if strings.Contains(h, ":") {
+			return "[" + strings.ToLower(h) + "]"
+		}
+		return strings.ToLower(h)
+	}
+	return strings.ToLower(host)
+}
+
+// resourceVariants keeps persisted bindings compatible across versions that
+// retained or omitted an explicit default port. Only the port varies; scheme,
+// host and the exact MCP path remain bound to this server.
+func resourceVariants(resource string) []string {
+	result := []string{resource}
+	u, err := url.Parse(resource)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return result
+	}
+	if normalized := stripDefaultPort(u.Scheme, u.Host); normalized != u.Host {
+		u.Host = normalized
+	} else if u.Port() == "" {
+		port := "443"
+		if u.Scheme == "http" {
+			port = "80"
+		}
+		u.Host = net.JoinHostPort(u.Hostname(), port)
+	} else {
+		return result
+	}
+	return append(result, u.String())
+}
+
+// resolveResource accepts either an omitted resource (common in MCP 2025-03-26
+// and generic OAuth2 clients) or a normalized URI matching this server's MCP
+// endpoint or origin, always canonicalizing to issuer+"/mcp". Any foreign
+// origin or unrelated path is rejected with invalid_target.
+func (s *Service) resolveResource(raw string) (string, error) {
+	issuer, err := s.Issuer()
+	if err != nil {
+		return "", err
+	}
+	canonical := issuer + "/mcp"
+	issuerURL, _ := url.Parse(issuer)
+	normalizedIssuer := issuerURL.Scheme + "://" + stripDefaultPort(issuerURL.Scheme, issuerURL.Host)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return canonical, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return "", problem("invalid_target", "resource must match this MCP server")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := stripDefaultPort(scheme, u.Host)
+	path := strings.TrimRight(u.Path, "/")
+	normalized := scheme + "://" + host + path
+	if normalized == normalizedIssuer+"/mcp" || normalized == normalizedIssuer {
+		return canonical, nil
+	}
+	return "", problem("invalid_target", "resource must match this MCP server")
 }
 
 func secret() (string, error) {
@@ -90,7 +160,8 @@ func hash(value string) string {
 }
 
 func isLoopback(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	h := strings.ToLower(host)
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
 func active(db *gorm.DB, userID uint) error {

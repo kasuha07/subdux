@@ -270,7 +270,19 @@ func TestConsentOwnershipAndDenial(t *testing.T) {
 
 func TestRejectUnsafeAuthorizationAndClientMetadata(t *testing.T) {
 	s, _, client := setup(t)
-	for _, redirect := range []string{"http://evil.example/callback", "https://user:pass@evil.example/", "https://evil.example/#fragment", "javascript:alert(1)", "http://127.0.0.2/callback", "http://localhost.evil.example/callback"} {
+	for _, redirect := range []string{
+		"http://evil.example/callback",
+		"https://user:pass@evil.example/",
+		"https://evil.example/#fragment",
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"file:///etc/passwd",
+		"vbscript:msgbox(1)",
+		"ftp://files.example/callback",
+		"chrome-extension://abcdef/callback",
+		"http://127.0.0.2/callback",
+		"http://localhost.evil.example/callback",
+	} {
 		if _, err := s.Register(ClientMetadata{RedirectURIs: []string{redirect}}); err == nil {
 			t.Fatal("accepted unsafe redirect", redirect)
 		}
@@ -349,5 +361,121 @@ func TestConcurrentCodeExchangeIssuesAtMostOneFamily(t *testing.T) {
 	var count int64
 	if err := s.db.Model(&model.MCPOAuthGrant{}).Count(&count).Error; err != nil || count != 1 {
 		t.Fatal("issued duplicate grants", err)
+	}
+}
+
+func TestOAuthCompatibilityResourceNativeRedirectsAndScopeChoice(t *testing.T) {
+	s, user, _ := setup(t)
+
+	// Native private-use URI schemes (Cursor, VS Code, reverse-DNS RFC 8252)
+	// are accepted alongside HTTPS and HTTP loopback.
+	nativeClient, err := s.Register(ClientMetadata{
+		ClientName: "  Cursor IDE  ",
+		RedirectURIs: []string{
+			"cursor://anysphere.cursor-mcp/oauth/callback",
+			"vscode://ms-vscode.mcp/callback",
+			"com.example.mcp:/oauth/callback",
+		},
+	})
+	if err != nil {
+		t.Fatalf("native client registration failed: %v", err)
+	}
+	if nativeClient.ClientName != "Cursor IDE" || nativeClient.ClientIDIssuedAt == 0 {
+		t.Fatalf("unexpected registered metadata: %+v", nativeClient)
+	}
+
+	// Single-URI client may omit redirect_uri, resource, scope, and state.
+	singleClient, err := s.Register(ClientMetadata{
+		ClientName:   "Single URI client",
+		RedirectURIs: []string{"cursor://anysphere.cursor-mcp/oauth/callback"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := oauth2.GenerateVerifier()
+	handle, err := s.Begin(url.Values{
+		"client_id":             {singleClient.ClientID},
+		"response_type":         {"code"},
+		"code_challenge":        {oauth2.S256ChallengeFromVerifier(verifier)},
+		"code_challenge_method": {"S256"},
+	})
+	if err != nil {
+		t.Fatalf("Begin without optional resource/scope/state/redirect_uri failed: %v", err)
+	}
+	if _, err := s.Consent(handle, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Even though client omitted scope, user explicitly chose Read & Write.
+	redirect, err := s.Decide(handle, user.ID, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(redirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Query().Has("state") {
+		t.Fatalf("unexpected empty state parameter in redirect: %s", redirect)
+	}
+	token, err := s.Exchange(url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {singleClient.ClientID},
+		"code":          {u.Query().Get("code")},
+		"code_verifier": {verifier},
+	})
+	if err != nil {
+		t.Fatalf("Exchange without optional resource/redirect_uri failed: %v", err)
+	}
+	if token.Scope != "read write" {
+		t.Fatalf("token.Scope = %q, want %q", token.Scope, "read write")
+	}
+
+	// Refresh token works with omitted client_id and normalized resource variants.
+	for _, res := range []string{"", "https://subdux.example/mcp/", "HTTPS://SUBDUX.EXAMPLE:443/mcp", "https://subdux.example"} {
+		refreshParams := url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {token.RefreshToken},
+		}
+		if res != "" {
+			refreshParams.Set("resource", res)
+		}
+		rotated, err := s.Exchange(refreshParams)
+		if err != nil {
+			t.Fatalf("refresh with resource %q failed: %v", res, err)
+		}
+		token = rotated
+	}
+	// Wrong path on same origin is still rejected.
+	if _, err := s.Exchange(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {token.RefreshToken},
+		"resource":      {"https://subdux.example/api"},
+	}); err == nil {
+		t.Fatal("accepted non-MCP path as resource")
+	}
+
+	// UpdateGrantScope toggles between read-only and read-write and enforces ownership.
+	principal, err := s.ValidateToken(token.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateGrantScope(user.ID+1, principal.GrantID, false); err == nil {
+		t.Fatal("another user updated grant scope")
+	}
+	updated, err := s.UpdateGrantScope(user.ID, principal.GrantID, false)
+	if err != nil || updated.Scopes != "read" {
+		t.Fatalf("downgrade scope = %+v, err = %v", updated, err)
+	}
+	updated, err = s.UpdateGrantScope(user.ID, principal.GrantID, true)
+	if err != nil || updated.Scopes != "read write" {
+		t.Fatalf("upgrade scope = %+v, err = %v", updated, err)
+	}
+
+	// RFC 7009 revocation works with omitted client_id.
+	if err := s.RevokeToken(token.AccessToken, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateToken(token.AccessToken); err == nil {
+		t.Fatal("revoked token remained valid")
 	}
 }

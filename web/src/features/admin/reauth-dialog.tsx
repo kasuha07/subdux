@@ -54,6 +54,7 @@ type ReauthOperation =
   | "import_subdux"
   | "import_wallos"
   | "authorize_mcp_client"
+  | "update_mcp_oauth_grant"
   | "backup_destination_create"
   | "backup_destination_update"
   | "backup_destination_delete"

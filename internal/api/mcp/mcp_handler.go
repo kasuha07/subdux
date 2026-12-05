@@ -137,12 +137,26 @@ func readMCPRequestMetadata(c echo.Context) mcpRequestMetadata {
 
 func (h *MCPHandler) MethodNotAllowed(c echo.Context) error {
 	c.Response().Header().Set("MCP-Protocol-Version", mcpResponseProtocolVersion(c))
+	c.Response().Header().Set("Allow", http.MethodPost)
 
-	if _, status, err := h.authenticate(c); err != nil {
+	principal, status, err := h.authenticate(c)
+	if err != nil {
 		return writeError(c, status, err.Error())
 	}
 	if err := validateMCPOrigin(c); err != nil {
 		return writeError(c, http.StatusForbidden, err.Error())
+	}
+	if err := validateMCPProtocolHeader(c); err != nil {
+		return writeError(c, http.StatusBadRequest, err.Error())
+	}
+	// Streamable HTTP clients probe GET /mcp with Accept: text/event-stream
+	// (no Content-Type) and call DELETE /mcp to close sessions. Return 405
+	// directly for OAuth clients, DELETE, or SSE GET probes so clients treat
+	// the stateless server cleanly per the MCP Streamable HTTP spec.
+	if principal.OAuthGrantID != nil ||
+		c.Request().Method == http.MethodDelete ||
+		(c.Request().Method == http.MethodGet && mcpAcceptsEventStream(c.Request().Header.Get(echo.HeaderAccept))) {
+		return c.NoContent(http.StatusMethodNotAllowed)
 	}
 	if err := validateMCPAcceptHeader(c); err != nil {
 		return writeError(c, http.StatusNotAcceptable, err.Error())
@@ -191,12 +205,16 @@ func (h *MCPHandler) authenticate(c echo.Context) (*mcpPrincipal, int, error) {
 }
 
 func (h *MCPHandler) oauthChallenge(c echo.Context, code string) {
-	value := `Bearer scope="read"`
+	parts := make([]string, 0, 3)
 	if issuer, err := h.oauth.WithContext(c.Request().Context()).Issuer(); err == nil {
-		value += fmt.Sprintf(", resource_metadata=%q", issuer+"/.well-known/oauth-protected-resource/mcp")
+		parts = append(parts, fmt.Sprintf("resource_metadata=%q", issuer+"/.well-known/oauth-protected-resource/mcp"))
 	}
 	if code != "" {
-		value += fmt.Sprintf(", error=%q, error_description=%q", code, "MCP authorization is required")
+		parts = append(parts, fmt.Sprintf("error=%q", code), fmt.Sprintf("error_description=%q", "MCP authorization is required"))
+	}
+	value := "Bearer"
+	if len(parts) > 0 {
+		value += " " + strings.Join(parts, ", ")
 	}
 	c.Response().Header().Set("WWW-Authenticate", value)
 }
@@ -289,6 +307,29 @@ func mcpAcceptsJSON(accept string) bool {
 			if prefix == "application" {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func mcpAcceptsEventStream(accept string) bool {
+	for _, part := range strings.Split(accept, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		mediaType, params, err := mime.ParseMediaType(part)
+		if err != nil {
+			continue
+		}
+		if q, ok := params["q"]; ok {
+			value, err := strconv.ParseFloat(q, 64)
+			if err == nil && value <= 0 {
+				continue
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
+			return true
 		}
 	}
 	return false

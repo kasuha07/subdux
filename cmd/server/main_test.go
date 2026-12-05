@@ -12,6 +12,30 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
+func TestResolveListenAddr(t *testing.T) {
+	tests := []struct {
+		name string
+		host string
+		port string
+		want string
+	}{
+		{name: "defaults", host: "", port: "", want: ":8080"},
+		{name: "custom port only", host: "", port: "9090", want: ":9090"},
+		{name: "ipv4 host and default port", host: "127.0.0.1", port: "", want: "127.0.0.1:8080"},
+		{name: "ipv4 host and custom port", host: "0.0.0.0", port: "3000", want: "0.0.0.0:3000"},
+		{name: "ipv6 host", host: "::1", port: "8080", want: "[::1]:8080"},
+		{name: "trims whitespace", host: " 127.0.0.1 ", port: " 8081 ", want: "127.0.0.1:8081"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := resolveListenAddr(tt.host, tt.port); got != tt.want {
+				t.Fatalf("resolveListenAddr(%q, %q) = %q, want %q", tt.host, tt.port, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestNewHTTPServerConfiguresTimeouts(t *testing.T) {
 	server := newHTTPServer(":8080", http.NewServeMux())
 

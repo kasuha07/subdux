@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react"
 import { Link, useSearchParams } from "react-router"
 import { useTranslation } from "react-i18next"
+import { Eye, ExternalLink, Pencil, ShieldCheck, User } from "lucide-react"
 import ReauthDialog from "@/features/admin/reauth-dialog"
 import { api, getUser, isBackendAPIError } from "@/lib/api"
+import { cn } from "@/lib/utils"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Label } from "@/components/ui/label"
+import { Separator } from "@/components/ui/separator"
 
 interface ConsentInfo {
   client_id: string
@@ -18,7 +20,7 @@ interface ConsentInfo {
 export default function MCPConsentPage() {
   const [params] = useSearchParams()
   const request = params.get("request") ?? ""
-  // A new interaction must start with fresh client details and unchecked write
+  // A new interaction must start with fresh client details and read-only
   // permission, including when the router changes the URL without a reload.
   return <MCPConsentRequest key={request} request={request} />
 }
@@ -65,35 +67,137 @@ function MCPConsentRequest({ request }: { request: string }) {
   }
 
   const invalid = !/^[A-Za-z0-9_-]{43}$/.test(request)
+  const clientRequestedWrite = info?.scopes.includes("write") ?? false
+
   return (
     <div className="flex min-h-screen items-center justify-center px-4 py-8">
       <Card className="w-full max-w-md">
-        <CardHeader>
-          <CardTitle>{t("settings.mcpOAuth.consentTitle")}</CardTitle>
+        <CardHeader className="space-y-1.5">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="size-5 text-primary" />
+            <CardTitle>{t("settings.mcpOAuth.consentTitle")}</CardTitle>
+          </div>
           <CardDescription>{t("settings.mcpOAuth.consentDescription")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {(error || invalid) && <p role="alert" className="text-sm text-destructive">{error || t("settings.mcpOAuth.invalidRequest")}</p>}
-          {!info && !error && !invalid && <p role="status">{t("common.loading")}</p>}
-          {info && <>
-            <div className="space-y-1 text-sm">
-              <p className="font-medium break-words">{info.client_name}</p>
-              <p className="break-all text-muted-foreground">{info.client_id}</p>
-              <p>{t("settings.mcpOAuth.signedInAs", { name: getUser()?.username ?? "" })}</p>
+          {(error || invalid) && (
+            <div role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              {error || t("settings.mcpOAuth.invalidRequest")}
             </div>
-            <p className="text-sm">{t("settings.mcpOAuth.readPermission")}</p>
-            {info.scopes.includes("write") && <div className="flex items-start gap-2">
-              <Checkbox id="mcp-write" checked={allowWrite} disabled={busy} onCheckedChange={(checked) => setAllowWrite(checked === true)} />
-              <Label htmlFor="mcp-write" className="text-sm leading-relaxed">{t("settings.mcpOAuth.writePermission")}</Label>
-            </div>}
-            <p className="text-xs text-muted-foreground">{t("settings.mcpOAuth.accessDescription")}</p>
-            <p className="break-all text-xs text-muted-foreground">{t("settings.mcpOAuth.redirectTo", { uri: info.redirect_uri })}</p>
-            <div className="flex gap-2">
-              <Button className="flex-1" disabled={busy} onClick={() => setReauthOpen(true)}>{busy ? t("common.loading") : t("settings.mcpOAuth.authorize")}</Button>
-              <Button variant="outline" disabled={busy} onClick={() => void decide(false)}>{t("settings.mcpOAuth.deny")}</Button>
-            </div>
-          </>}
-          <Button variant="ghost" asChild><Link to="/">{t("settings.mcpOAuth.back")}</Link></Button>
+          )}
+          {!info && !error && !invalid && (
+            <p role="status" className="text-sm text-muted-foreground">{t("common.loading")}</p>
+          )}
+          {info && (
+            <>
+              <div className="space-y-2 rounded-md border bg-muted/40 p-3 text-sm">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-medium break-words">{info.client_name}</p>
+                    <p className="mt-0.5 break-all font-mono text-xs text-muted-foreground">{info.client_id}</p>
+                  </div>
+                </div>
+                <Separator />
+                <div className="space-y-1 text-xs text-muted-foreground">
+                  <p className="flex items-center gap-1.5">
+                    <User className="size-3.5 shrink-0" />
+                    <span>{t("settings.mcpOAuth.signedInAs", { name: getUser()?.username ?? "" })}</span>
+                  </p>
+                  <p className="flex items-start gap-1.5 break-all">
+                    <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{t("settings.mcpOAuth.redirectTo", { uri: info.redirect_uri })}</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p id="mcp-permission-label" className="text-sm font-medium">
+                    {t("settings.mcpOAuth.permissionModeLabel")}
+                  </p>
+                  {clientRequestedWrite && (
+                    <Badge variant="outline" className="text-[11px]">
+                      {t("settings.mcpOAuth.clientRequestedWrite")}
+                    </Badge>
+                  )}
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-labelledby="mcp-permission-label"
+                  className="grid gap-2"
+                >
+                  <button
+                    id="mcp-permission-read"
+                    type="button"
+                    role="radio"
+                    aria-checked={!allowWrite}
+                    disabled={busy}
+                    onClick={() => setAllowWrite(false)}
+                    className={cn(
+                      "flex items-start gap-3 rounded-md border p-3 text-left transition-colors",
+                      !allowWrite
+                        ? "border-primary bg-primary/5 ring-1 ring-primary/20"
+                        : "border-border hover:bg-muted/50",
+                      busy && "pointer-events-none opacity-60",
+                    )}
+                  >
+                    <Eye className={cn("mt-0.5 size-4 shrink-0", !allowWrite ? "text-primary" : "text-muted-foreground")} />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium">{t("settings.apiKeys.scopeReadOnly")}</span>
+                        <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
+                          {t("settings.mcpOAuth.recommended")}
+                        </Badge>
+                      </div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {t("settings.mcpOAuth.readPermission")}
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    id="mcp-permission-write"
+                    type="button"
+                    role="radio"
+                    aria-checked={allowWrite}
+                    disabled={busy}
+                    onClick={() => setAllowWrite(true)}
+                    className={cn(
+                      "flex items-start gap-3 rounded-md border p-3 text-left transition-colors",
+                      allowWrite
+                        ? "border-primary bg-primary/5 ring-1 ring-primary/20"
+                        : "border-border hover:bg-muted/50",
+                      busy && "pointer-events-none opacity-60",
+                    )}
+                  >
+                    <Pencil className={cn("mt-0.5 size-4 shrink-0", allowWrite ? "text-primary" : "text-muted-foreground")} />
+                    <div className="min-w-0 space-y-0.5">
+                      <span className="text-sm font-medium">{t("settings.apiKeys.scopeReadWrite")}</span>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {t("settings.mcpOAuth.writePermission")}
+                      </p>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t("settings.mcpOAuth.accessDescription")}
+              </p>
+
+              <div className="flex gap-2">
+                <Button className="flex-1" disabled={busy} onClick={() => setReauthOpen(true)}>
+                  {busy ? t("common.loading") : t("settings.mcpOAuth.authorize")}
+                </Button>
+                <Button variant="outline" disabled={busy} onClick={() => void decide(false)}>
+                  {t("settings.mcpOAuth.deny")}
+                </Button>
+              </div>
+            </>
+          )}
+          <Button variant="ghost" size="sm" className="w-full" asChild>
+            <Link to="/">{t("settings.mcpOAuth.back")}</Link>
+          </Button>
         </CardContent>
       </Card>
       {/* Approval mints a refreshable machine credential, so it needs the

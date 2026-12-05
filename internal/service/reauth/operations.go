@@ -32,6 +32,7 @@ const (
 	ReauthOperationImportSubdux          = "import_subdux"
 	ReauthOperationImportWallos          = "import_wallos"
 	ReauthOperationAuthorizeMCPClient    = "authorize_mcp_client"
+	ReauthOperationUpdateMCPGrant        = "update_mcp_oauth_grant"
 	// ReauthOperationAdminSecuritySettings covers admin settings that decide
 	// which identity provider is trusted and how outbound requests are
 	// filtered. See admin.Service.SettingsUpdateRequiresReauth.
@@ -69,6 +70,7 @@ func IsValidReauthOperation(operation string) bool {
 		ReauthOperationImportSubdux,
 		ReauthOperationImportWallos,
 		ReauthOperationAuthorizeMCPClient,
+		ReauthOperationUpdateMCPGrant,
 		ReauthOperationAdminSecuritySettings:
 		return true
 	default:

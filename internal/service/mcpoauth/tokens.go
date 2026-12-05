@@ -2,6 +2,7 @@ package mcpoauth
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"slices"
@@ -43,12 +44,9 @@ func verifierValid(value string) bool {
 }
 
 func (s *Service) Exchange(params url.Values) (*TokenResponse, error) {
-	resource, err := s.Resource()
+	resource, err := s.resolveResource(params.Get("resource"))
 	if err != nil {
 		return nil, err
-	}
-	if params.Get("resource") != resource {
-		return nil, problem("invalid_target", "resource must match this MCP server")
 	}
 	if params.Get("client_secret") != "" {
 		return nil, problem("invalid_client", "only public PKCE clients are supported")
@@ -58,23 +56,31 @@ func (s *Service) Exchange(params url.Values) (*TokenResponse, error) {
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		txService := *s
 		txService.db = tx
-		var client model.MCPOAuthClient
-		if err := tx.Where("id = ?", params.Get("client_id")).Take(&client).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return problem("invalid_client", "unknown client")
-			}
-			return err
-		}
+		clientID := params.Get("client_id")
 		var grant model.MCPOAuthGrant
 		switch params.Get("grant_type") {
 		case "authorization_code":
+			var client model.MCPOAuthClient
+			if err := tx.Where("id = ?", clientID).Take(&client).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return problem("invalid_client", "unknown client")
+				}
+				return err
+			}
 			var request model.MCPOAuthRequest
 			if err := tx.Where("code_hash = ?", hash(params.Get("code"))).Take(&request).Error; err != nil {
 				return problem("invalid_grant", "invalid authorization code")
 			}
+			redirectURI := params.Get("redirect_uri")
+			if redirectURI == "" {
+				var registered []string
+				if json.Unmarshal([]byte(client.RedirectURIs), &registered) == nil && len(registered) == 1 && registered[0] == request.RedirectURI {
+					redirectURI = registered[0]
+				}
+			}
 			verifier := params.Get("code_verifier")
 			challenge := oauth2.S256ChallengeFromVerifier(verifier)
-			if request.ClientID != client.ID || request.Resource != resource || request.RedirectURI != params.Get("redirect_uri") || request.UserID == nil || !verifierValid(verifier) || subtle.ConstantTimeCompare([]byte(challenge), []byte(request.CodeChallenge)) != 1 {
+			if request.ClientID != client.ID || !slices.Contains(resourceVariants(resource), request.Resource) || request.RedirectURI != redirectURI || request.UserID == nil || !verifierValid(verifier) || subtle.ConstantTimeCompare([]byte(challenge), []byte(request.CodeChallenge)) != 1 {
 				return problem("invalid_grant", "authorization code binding or PKCE validation failed")
 			}
 			// Conditional consumption serializes concurrent exchanges on SQLite
@@ -117,7 +123,18 @@ func (s *Service) Exchange(params url.Values) (*TokenResponse, error) {
 			if err := tx.Where("hash = ? AND kind = ?", hash(params.Get("refresh_token")), "refresh").Take(&token).Error; err != nil {
 				return problem("invalid_grant", "invalid refresh token")
 			}
-			if err := tx.Where("id = ? AND client_id = ? AND resource = ?", token.GrantID, client.ID, resource).Take(&grant).Error; err != nil {
+			grantQuery := tx.Where("id = ? AND resource IN ?", token.GrantID, resourceVariants(resource))
+			if clientID != "" {
+				var client model.MCPOAuthClient
+				if err := tx.Where("id = ?", clientID).Take(&client).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return problem("invalid_client", "unknown client")
+					}
+					return err
+				}
+				grantQuery = grantQuery.Where("client_id = ?", client.ID)
+			}
+			if err := grantQuery.Take(&grant).Error; err != nil {
 				return problem("invalid_grant", "invalid refresh token binding")
 			}
 			if token.ConsumedAt != nil {
@@ -204,7 +221,11 @@ func (s *Service) issue(grant model.MCPOAuthGrant) (*TokenResponse, error) {
 	if err := s.db.Create(&tokens).Error; err != nil {
 		return nil, err
 	}
-	return &TokenResponse{access, "Bearer", int64(time.Until(expiration).Seconds()), refresh, grant.Scopes}, nil
+	expiresIn := int64(time.Until(expiration).Seconds())
+	if expiresIn < 1 {
+		expiresIn = 1
+	}
+	return &TokenResponse{access, "Bearer", expiresIn, refresh, grant.Scopes}, nil
 }
 
 func (s *Service) ValidateToken(raw string) (*Principal, error) {
@@ -220,7 +241,7 @@ func (s *Service) ValidateToken(raw string) (*Principal, error) {
 		return nil, problem("invalid_token", "MCP access token expired or invalid")
 	}
 	var grant model.MCPOAuthGrant
-	if err := s.db.Where("id = ? AND resource = ? AND revoked_at IS NULL AND expires_at > ?", token.GrantID, resource, time.Now()).Take(&grant).Error; err != nil {
+	if err := s.db.Where("id = ? AND resource IN ? AND revoked_at IS NULL AND expires_at > ?", token.GrantID, resourceVariants(resource), time.Now()).Take(&grant).Error; err != nil {
 		return nil, problem("invalid_token", "MCP authorization expired or revoked")
 	}
 	if err := active(s.db, grant.UserID); err != nil {
@@ -234,8 +255,11 @@ func (s *Service) ValidateToken(raw string) (*Principal, error) {
 }
 
 // RFC 7009 revocation deliberately returns success for unknown or mismatched
-// tokens; possession plus the matching client ID can only revoke that family.
+// tokens; possession (plus matching client ID when supplied) revokes that family.
 func (s *Service) RevokeToken(raw, clientID string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
 	var token model.MCPOAuthToken
 	if err := s.db.Where("hash = ?", hash(raw)).Take(&token).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -243,5 +267,9 @@ func (s *Service) RevokeToken(raw, clientID string) error {
 		}
 		return err
 	}
-	return s.db.Model(&model.MCPOAuthGrant{}).Where("id = ? AND client_id = ?", token.GrantID, clientID).Update("revoked_at", time.Now()).Error
+	query := s.db.Model(&model.MCPOAuthGrant{}).Where("id = ?", token.GrantID)
+	if clientID != "" {
+		query = query.Where("client_id = ?", clientID)
+	}
+	return query.Update("revoked_at", time.Now()).Error
 }

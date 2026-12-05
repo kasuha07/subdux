@@ -196,15 +196,32 @@ func oauthExchange(t *testing.T, e *echo.Echo, interaction oauthInteraction, dec
 
 func TestMCPOAuthRoutesDiscoveryAccessAndRevocation(t *testing.T) {
 	e, db, user, human := oauthFixture(t)
-	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server"} {
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/mcp",
+	} {
 		rec := oauthRequest(t, e, "GET", path, "", "", nil)
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "https://subdux.example") {
 			t.Fatal("discovery failed", path)
 		}
+		if rec.Header().Get("Access-Control-Allow-Origin") != "*" || rec.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("unexpected CORS headers on %s: origin=%q creds=%q", path, rec.Header().Get("Access-Control-Allow-Origin"), rec.Header().Get("Access-Control-Allow-Credentials"))
+		}
+		if strings.Contains(path, "oauth-protected-resource") && !strings.Contains(rec.Body.String(), `"write"`) {
+			t.Fatalf("resource metadata missing write scope: %s", rec.Body.String())
+		}
+		opt := oauthRequest(t, e, "OPTIONS", path, "", "", nil)
+		if opt.Code != http.StatusNoContent || opt.Header().Get("Access-Control-Allow-Origin") != "*" {
+			t.Fatalf("CORS preflight failed on %s: status=%d", path, opt.Code)
+		}
 	}
 	rec := oauthRequest(t, e, "GET", "/mcp", "", "", nil)
-	if rec.Code != 401 || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "resource_metadata=") {
-		t.Fatal("no OAuth discovery challenge")
+	if rec.Code != 401 || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "resource_metadata=") || strings.Contains(rec.Header().Get("WWW-Authenticate"), `scope="read"`) {
+		t.Fatalf("unexpected OAuth discovery challenge: %q", rec.Header().Get("WWW-Authenticate"))
 	}
 	read := oauthRouteToken(t, e, human, false)
 	rec = oauthRequest(t, e, "POST", "/mcp", read.AccessToken, "application/json", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
@@ -371,5 +388,114 @@ func TestMCPOAuthGrantsRevokedByLogoutAll(t *testing.T) {
 	var active int64
 	if err := db.Model(&model.MCPOAuthGrant{}).Where("user_id = ? AND revoked_at IS NULL", user.ID).Count(&active).Error; err != nil || active != 0 {
 		t.Fatalf("active grants after logout-all = %d, err %v", active, err)
+	}
+}
+
+func TestMCPOAuthGrantScopeUpdateAndStreamableHTTPCompatibility(t *testing.T) {
+	e, db, user, human := oauthFixture(t)
+	tokens := oauthRouteToken(t, e, human, false)
+
+	// Streamable HTTP SSE probe (GET /mcp with Accept: text/event-stream, no Content-Type)
+	// and DELETE /mcp return 405 Method Not Allowed with Allow: POST.
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/mcp", nil)
+		req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
+		if method == http.MethodGet {
+			req.Header.Set("Accept", "text/event-stream")
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+			t.Fatalf("%s /mcp status=%d allow=%q, want 405 Allow: POST", method, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+
+	var grant model.MCPOAuthGrant
+	if err := db.Where("user_id = ?", user.ID).Take(&grant).Error; err != nil {
+		t.Fatal(err)
+	}
+	grantPath := "/api/mcp/oauth/grants/" + strconv.Itoa(int(grant.ID))
+
+	// Machine API key cannot update OAuth grants.
+	apiKey := createMCPRouteAPIKey(t, db, user)
+	keyReq := httptest.NewRequest(http.MethodPut, grantPath, bytes.NewReader([]byte(`{"allow_write":true}`)))
+	keyReq.Header.Set("Content-Type", "application/json")
+	keyReq.Header.Set("X-API-Key", apiKey)
+	keyRec := httptest.NewRecorder()
+	e.ServeHTTP(keyRec, keyReq)
+	if keyRec.Code != http.StatusForbidden {
+		t.Fatalf("API key updated OAuth grant: status %d", keyRec.Code)
+	}
+
+	// Escalating read-only -> read-write requires update_mcp_oauth_grant reauth ticket.
+	for name, ticket := range map[string]string{
+		"missing ticket":         "",
+		"wrong-operation ticket": mintReauthTicket(t, e, human, servicereauth.ReauthOperationAuthorizeMCPClient),
+	} {
+		req := httptest.NewRequest(http.MethodPut, grantPath, bytes.NewReader([]byte(`{"allow_write":true}`)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+human)
+		if ticket != "" {
+			req.Header.Set(apimw.ReauthTicketHeader, ticket)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !hasErrorCodeForMessage(rec.Body.String(), "re-authentication required") {
+			t.Fatalf("%s: status %d, body %s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Escalating with a valid ticket enables writes immediately on the existing token.
+	ticket := mintReauthTicket(t, e, human, servicereauth.ReauthOperationUpdateMCPGrant)
+	req := httptest.NewRequest(http.MethodPut, grantPath, bytes.NewReader([]byte(`{"allow_write":true}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+human)
+	req.Header.Set(apimw.ReauthTicketHeader, ticket)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"read write"`) {
+		t.Fatalf("upgrade grant failed: status %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	create := []byte(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_subscription","arguments":{"idempotency_key":"scope-upgrade-test","name":"Upgraded sub","amount":15,"next_billing_date":"2026-11-01"}}}`)
+	rec = oauthRequest(t, e, "POST", "/mcp", tokens.AccessToken, "application/json", create)
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), `"isError":true`) {
+		t.Fatalf("upgraded token write failed: %s", rec.Body.String())
+	}
+
+	// Downgrading read-write -> read-only requires no reauth ticket and immediately blocks writes.
+	req = httptest.NewRequest(http.MethodPut, grantPath, bytes.NewReader([]byte(`{"allow_write":false}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+human)
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "write") {
+		t.Fatalf("downgrade grant failed: status %d, body %s", rec.Code, rec.Body.String())
+	}
+	create2 := []byte(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"create_subscription","arguments":{"idempotency_key":"scope-downgrade-test","name":"Blocked sub","amount":15,"next_billing_date":"2026-11-01"}}}`)
+	rec = oauthRequest(t, e, "POST", "/mcp", tokens.AccessToken, "application/json", create2)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "insufficient_scope") {
+		t.Fatalf("downgraded token still allowed write: %s", rec.Body.String())
+	}
+
+	// Token endpoint accepts HTTP Basic auth with empty secret (common in OAuth2 SDKs),
+	// while still rejecting non-empty client secrets.
+	refreshBody := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.RefreshToken}}.Encode()
+	badBasic := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refreshBody))
+	badBasic.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badBasic.SetBasicAuth(grant.ClientID, "unexpected-secret")
+	badRec := httptest.NewRecorder()
+	e.ServeHTTP(badRec, badBasic)
+	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), "invalid_client") {
+		t.Fatalf("non-empty basic secret accepted: status %d, body %s", badRec.Code, badRec.Body.String())
+	}
+
+	okBasic := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refreshBody))
+	okBasic.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okBasic.SetBasicAuth(grant.ClientID, "")
+	okRec := httptest.NewRecorder()
+	e.ServeHTTP(okRec, okBasic)
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), `"access_token"`) {
+		t.Fatalf("empty-secret basic auth failed: status %d, body %s", okRec.Code, okRec.Body.String())
 	}
 }

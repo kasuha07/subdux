@@ -7,7 +7,9 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kasuha07/subdux/internal/api/apimw"
@@ -57,26 +59,96 @@ func oauthForm(c echo.Context) (url.Values, error) {
 	if err != nil || mediaType != "application/x-www-form-urlencoded" {
 		return nil, &mcpoauth.ProtocolError{Code: "invalid_request", Description: "content type must be application/x-www-form-urlencoded"}
 	}
-	if c.Request().Header.Get(echo.HeaderAuthorization) != "" {
-		return nil, &mcpoauth.ProtocolError{Code: "invalid_client", Description: "use a public client ID and PKCE without client authentication"}
+	var basicClientID string
+	if authHeader := c.Request().Header.Get(echo.HeaderAuthorization); authHeader != "" {
+		user, pass, ok := c.Request().BasicAuth()
+		if !ok || pass != "" {
+			return nil, &mcpoauth.ProtocolError{Code: "invalid_client", Description: "use a public client ID and PKCE without client authentication"}
+		}
+		unescaped, err := url.QueryUnescape(user)
+		if err != nil {
+			return nil, &mcpoauth.ProtocolError{Code: "invalid_client", Description: "invalid client ID encoding"}
+		}
+		basicClientID = unescaped
 	}
 	if err := c.Request().ParseForm(); err != nil {
 		return nil, &mcpoauth.ProtocolError{Code: "invalid_request", Description: "invalid form body"}
 	}
 	params := c.Request().PostForm
-	return params, uniqueOAuthParams(params)
+	if err := uniqueOAuthParams(params); err != nil {
+		return nil, err
+	}
+	if basicClientID != "" {
+		if formClientID := params.Get("client_id"); formClientID != "" && formClientID != basicClientID {
+			return nil, &mcpoauth.ProtocolError{Code: "invalid_client", Description: "conflicting client IDs"}
+		}
+		params.Set("client_id", basicClientID)
+	}
+	return params, nil
+}
+
+// IsPublicMCPOAuthPath reports whether path belongs to the public OAuth
+// discovery, registration, token, or revocation endpoints that accept
+// non-credentialed cross-origin requests from browser-based MCP clients.
+func IsPublicMCPOAuthPath(path string) bool {
+	switch path {
+	case "/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/mcp",
+		"/oauth/register",
+		"/oauth/token",
+		"/oauth/revoke":
+		return true
+	default:
+		return false
+	}
+}
+
+func oauthPublicCORSMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		h := c.Response().Header()
+		h.Set(echo.HeaderAccessControlAllowOrigin, "*")
+		h.Set(echo.HeaderAccessControlAllowMethods, "GET, POST, OPTIONS")
+		h.Set(echo.HeaderAccessControlAllowHeaders, "Content-Type, Authorization, Accept, MCP-Protocol-Version")
+		h.Set(echo.HeaderAccessControlMaxAge, "600")
+		if c.Request().Method == http.MethodOptions {
+			return c.NoContent(http.StatusNoContent)
+		}
+		return next(c)
+	}
 }
 
 func (h *MCPOAuthHandler) Mount(e *echo.Echo, settings *systemsettings.Service) {
 	gate := apimw.MCPEnabledMiddleware(settings)
 	body := apimw.RequestBodyLimitMiddleware(64<<10, nil)
-	e.GET("/.well-known/oauth-protected-resource", h.ResourceMetadata, gate)
-	e.GET("/.well-known/oauth-protected-resource/mcp", h.ResourceMetadata, gate)
-	e.GET("/.well-known/oauth-authorization-server", h.ServerMetadata, gate)
+	noContent := func(c echo.Context) error { return c.NoContent(http.StatusNoContent) }
+
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/mcp",
+	} {
+		e.GET(path, h.ResourceMetadata, gate, oauthPublicCORSMiddleware)
+		e.OPTIONS(path, noContent, gate, oauthPublicCORSMiddleware)
+	}
+	for _, path := range []string{
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/mcp",
+	} {
+		e.GET(path, h.ServerMetadata, gate, oauthPublicCORSMiddleware)
+		e.OPTIONS(path, noContent, gate, oauthPublicCORSMiddleware)
+	}
 	e.GET("/oauth/authorize", h.Authorize, gate, apimw.AuthIPRateLimit(30, time.Minute))
-	e.POST("/oauth/register", h.Register, gate, body, apimw.AuthIPRateLimit(10, time.Minute))
-	e.POST("/oauth/token", h.Token, gate, body, apimw.AuthIPRateLimit(120, time.Minute))
-	e.POST("/oauth/revoke", h.RevokeToken, gate, body, apimw.AuthIPRateLimit(60, time.Minute))
+	e.POST("/oauth/register", h.Register, gate, oauthPublicCORSMiddleware, body, apimw.AuthIPRateLimit(10, time.Minute))
+	e.OPTIONS("/oauth/register", noContent, gate, oauthPublicCORSMiddleware)
+	e.POST("/oauth/token", h.Token, gate, oauthPublicCORSMiddleware, body, apimw.AuthIPRateLimit(120, time.Minute))
+	e.OPTIONS("/oauth/token", noContent, gate, oauthPublicCORSMiddleware)
+	e.POST("/oauth/revoke", h.RevokeToken, gate, oauthPublicCORSMiddleware, body, apimw.AuthIPRateLimit(60, time.Minute))
+	e.OPTIONS("/oauth/revoke", noContent, gate, oauthPublicCORSMiddleware)
 }
 
 func (h *MCPOAuthHandler) RegisterRoutes(g RouteGroups) {
@@ -85,6 +157,7 @@ func (h *MCPOAuthHandler) RegisterRoutes(g RouteGroups) {
 	g.HumanProtected.GET("/mcp/oauth/requests/:request", h.Consent, gate)
 	g.HumanProtected.POST("/mcp/oauth/requests/:request", h.Decide, gate)
 	g.HumanProtected.GET("/mcp/oauth/grants", h.Grants)
+	g.HumanProtected.PUT("/mcp/oauth/grants/:id", h.UpdateGrant)
 	g.HumanProtected.DELETE("/mcp/oauth/grants/:id", h.RevokeGrant)
 }
 
@@ -110,7 +183,7 @@ func (h *MCPOAuthHandler) ResourceMetadata(c echo.Context) error {
 	}
 	return c.JSON(http.StatusOK, echo.Map{
 		"resource": issuer + "/mcp", "authorization_servers": []string{issuer},
-		"scopes_supported": []string{"read"}, "bearer_methods_supported": []string{"header"},
+		"scopes_supported": []string{"read", "write", "offline_access"}, "bearer_methods_supported": []string{"header"},
 		"resource_name": "Subdux MCP",
 	})
 }
@@ -253,6 +326,56 @@ func (h *MCPOAuthHandler) Grants(c echo.Context) error {
 		return oauthHumanError(c, err)
 	}
 	return c.JSON(http.StatusOK, result)
+}
+
+func (h *MCPOAuthHandler) UpdateGrant(c echo.Context) error {
+	oauthHeaders(c)
+	id, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil || id == 0 {
+		return httpx.WriteError(c, http.StatusBadRequest, "mcp_oauth_request_invalid")
+	}
+	mediaType, _, err := mime.ParseMediaType(c.Request().Header.Get(echo.HeaderContentType))
+	if err != nil || mediaType != echo.MIMEApplicationJSON {
+		return httpx.WriteError(c, http.StatusUnsupportedMediaType, "mcp_oauth_request_invalid")
+	}
+	var input struct {
+		AllowWrite *bool `json:"allow_write"`
+	}
+	decoder := json.NewDecoder(c.Request().Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil || input.AllowWrite == nil {
+		return httpx.WriteError(c, http.StatusBadRequest, "mcp_oauth_request_invalid")
+	}
+	if err := decoder.Decode(new(interface{})); err != io.EOF {
+		return httpx.WriteError(c, http.StatusBadRequest, "mcp_oauth_request_invalid")
+	}
+	userID := apimw.From(c).UserID
+	svc := h.Service.WithContext(c.Request().Context())
+	existing, err := svc.GetGrant(userID, uint(id))
+	if err != nil {
+		return oauthHumanError(c, err)
+	}
+	// A repeated write permission request is already satisfied. Return the
+	// observed grant without a mutation, so a concurrent downgrade cannot be
+	// overwritten using this stale read and retries need no new reauth ticket.
+	if *input.AllowWrite && slices.Contains(strings.Fields(existing.Scopes), "write") {
+		return c.JSON(http.StatusOK, existing)
+	}
+	// Only an actual escalation needs step-up. Downgrading stays ticket-free.
+	if *input.AllowWrite {
+		if err := h.Reauth.WithContext(c.Request().Context()).Consume(
+			userID,
+			servicereauth.ReauthOperationUpdateMCPGrant,
+			apimw.ReauthTicketFromRequest(c),
+		); err != nil {
+			return apimw.WriteReauthError(c, err)
+		}
+	}
+	updated, err := svc.UpdateGrantScope(userID, uint(id), *input.AllowWrite)
+	if err != nil {
+		return oauthHumanError(c, err)
+	}
+	return c.JSON(http.StatusOK, updated)
 }
 
 func (h *MCPOAuthHandler) RevokeGrant(c echo.Context) error {

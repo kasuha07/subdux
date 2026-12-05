@@ -181,8 +181,10 @@ export default function SettingsAPIKeyTab({ active }: SettingsAPIKeyTabProps) {
 
   return (
     <TabsContent value="apikey" className="settings-tab-content">
-      <div className="space-y-4">
+      <div className="space-y-6">
         <MCPOAuthConnections active={active} />
+        <Separator />
+        <div className="space-y-4">
         <div className="flex items-start justify-between">
           <div>
             <h2 className="text-base font-semibold tracking-tight select-none">
@@ -430,6 +432,7 @@ export default function SettingsAPIKeyTab({ active }: SettingsAPIKeyTabProps) {
             ))}
           </div>
         )}
+        </div>
       </div>
     </TabsContent>
   )

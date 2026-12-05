@@ -20,7 +20,7 @@ type ConsentInfo struct {
 }
 
 func scopeSet(raw string) (string, error) {
-	if len(raw) > 100 {
+	if len(raw) > 256 {
 		return "", problem("invalid_scope", "unsupported scopes")
 	}
 	values := strings.Fields(raw)
@@ -43,6 +43,18 @@ func scopeSet(raw string) (string, error) {
 	return strings.Join(result, " "), nil
 }
 
+func applyWritePermission(existingScopes string, allowWrite bool) string {
+	values := strings.Fields(existingScopes)
+	result := []string{"read"}
+	if allowWrite {
+		result = append(result, "write")
+	}
+	if slices.Contains(values, "offline_access") {
+		result = append(result, "offline_access")
+	}
+	return strings.Join(result, " ")
+}
+
 func (s *Service) Begin(params url.Values) (string, error) {
 	if params.Get("response_type") != "code" {
 		return "", problem("unsupported_response_type", "only authorization code is supported")
@@ -55,12 +67,9 @@ func (s *Service) Begin(params url.Values) (string, error) {
 	if len(params.Get("state")) > 2048 {
 		return "", problem("invalid_request", "state is too long")
 	}
-	resource, err := s.Resource()
+	resource, err := s.resolveResource(params.Get("resource"))
 	if err != nil {
 		return "", err
-	}
-	if params.Get("resource") != resource {
-		return "", problem("invalid_target", "resource must match this MCP server")
 	}
 	client, err := s.clientByID(params.Get("client_id"))
 	if err != nil {
@@ -70,6 +79,9 @@ func (s *Service) Begin(params url.Values) (string, error) {
 	var registered []string
 	if err := json.Unmarshal([]byte(client.RedirectURIs), &registered); err != nil {
 		return "", err
+	}
+	if redirect == "" && len(registered) == 1 {
+		redirect = registered[0]
 	}
 	if !slices.ContainsFunc(registered, func(raw string) bool { return redirectMatches(raw, redirect) }) {
 		return "", problem("invalid_request", "redirect URI is not registered")
@@ -135,7 +147,7 @@ func (s *Service) Decide(handle string, userID uint, approve, allowWrite bool) (
 		if err != nil {
 			return err
 		}
-		if request.Resource != issuer+"/mcp" {
+		if !slices.Contains(resourceVariants(issuer+"/mcp"), request.Resource) {
 			return problem("invalid_target", "the MCP resource has changed")
 		}
 		u, _ := url.Parse(request.RedirectURI)
@@ -143,7 +155,9 @@ func (s *Service) Decide(handle string, userID uint, approve, allowWrite bool) (
 		for _, field := range []string{"code", "error", "error_description", "state", "iss"} {
 			query.Del(field)
 		}
-		query.Set("state", request.State)
+		if request.State != "" {
+			query.Set("state", request.State)
+		}
 		query.Set("iss", issuer)
 		now := time.Now()
 		updates := map[string]any{"decided_at": now}
@@ -155,9 +169,7 @@ func (s *Service) Decide(handle string, userID uint, approve, allowWrite bool) (
 			query.Set("code", "sdx_mcpc_"+code)
 			updates["code_hash"] = hash(query.Get("code"))
 			updates["expires_at"] = now.Add(CodeTTL)
-			if !allowWrite {
-				updates["scopes"] = strings.ReplaceAll(request.Scopes, " write", "")
-			}
+			updates["scopes"] = applyWritePermission(request.Scopes, allowWrite)
 		} else {
 			query.Set("error", "access_denied")
 			query.Set("error_description", "the user denied authorization")
@@ -180,6 +192,38 @@ func (s *Service) ListGrants(userID uint) ([]model.MCPOAuthGrant, error) {
 	grants := []model.MCPOAuthGrant{}
 	err := s.db.Where("user_id = ? AND revoked_at IS NULL AND expires_at > ?", userID, time.Now()).Order("created_at DESC").Limit(50).Find(&grants).Error
 	return grants, err
+}
+
+func (s *Service) GetGrant(userID, grantID uint) (*model.MCPOAuthGrant, error) {
+	var grant model.MCPOAuthGrant
+	if err := s.db.Where("id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?", grantID, userID, time.Now()).Take(&grant).Error; err != nil {
+		return nil, problem("invalid_request", "authorization not found")
+	}
+	return &grant, nil
+}
+
+func (s *Service) UpdateGrantScope(userID, grantID uint, allowWrite bool) (*model.MCPOAuthGrant, error) {
+	if err := active(s.db, userID); err != nil {
+		return nil, err
+	}
+	var updated model.MCPOAuthGrant
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?", grantID, userID, time.Now()).Take(&updated).Error; err != nil {
+			return problem("invalid_request", "authorization not found")
+		}
+		scopes := applyWritePermission(updated.Scopes, allowWrite)
+		if scopes != updated.Scopes {
+			if err := tx.Model(&model.MCPOAuthGrant{}).Where("id = ? AND user_id = ?", grantID, userID).Update("scopes", scopes).Error; err != nil {
+				return err
+			}
+			updated.Scopes = scopes
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
 }
 
 func (s *Service) RevokeGrant(userID, grantID uint) error {

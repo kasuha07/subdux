@@ -25,8 +25,8 @@ vi.mock("@/features/admin/reauth-dialog", () => ({
     open ? <button id="reauth-verify" data-operation={operation} onClick={() => void onVerified("test-ticket")}>verify</button> : null,
 }))
 
-function client(name: string) {
-  return { client_id: name, client_name: name, redirect_uri: "https://client.example/callback", scopes: ["read", "write"] }
+function client(name: string, scopes: string[] = ["read", "write"]) {
+  return { client_id: name, client_name: name, redirect_uri: "https://client.example/callback", scopes }
 }
 
 describe("MCP consent interactions", () => {
@@ -51,22 +51,26 @@ describe("MCP consent interactions", () => {
     Array.from(container.querySelectorAll("button")).find((button) => button.textContent === label)?.click()
   }
 
-  it("clears displayed client and write approval while a new request loads", async () => {
+  it("clears displayed client and resets permission to read-only while a new request loads", async () => {
     vi.mocked(api.get).mockResolvedValue(client("First client"))
     await render()
-    await act(async () => container.querySelector<HTMLButtonElement>("#mcp-write")?.click())
-    expect(container.querySelector("#mcp-write")?.getAttribute("data-state")).toBe("checked")
+    expect(container.querySelector("#mcp-permission-read")?.getAttribute("aria-checked")).toBe("true")
+    expect(container.querySelector("#mcp-permission-write")?.getAttribute("aria-checked")).toBe("false")
+
+    await act(async () => container.querySelector<HTMLButtonElement>("#mcp-permission-write")?.click())
+    expect(container.querySelector("#mcp-permission-write")?.getAttribute("aria-checked")).toBe("true")
 
     let resolve!: (value: ReturnType<typeof client>) => void
     vi.mocked(api.get).mockReturnValue(new Promise((done) => { resolve = done }))
     interaction.request = "b".repeat(43)
     await render()
     expect(container.textContent).not.toContain("First client")
-    expect(container.querySelector("#mcp-write")).toBeNull()
+    expect(container.querySelector("#mcp-permission-write")).toBeNull()
     expect(container.querySelector('[role="status"]')).not.toBeNull()
     await act(async () => resolve(client("Second client")))
     expect(container.textContent).toContain("Second client")
-    expect(container.querySelector("#mcp-write")?.getAttribute("data-state")).toBe("unchecked")
+    expect(container.querySelector("#mcp-permission-read")?.getAttribute("aria-checked")).toBe("true")
+    expect(container.querySelector("#mcp-permission-write")?.getAttribute("aria-checked")).toBe("false")
 
     vi.mocked(api.post).mockRejectedValue(new Error("fixture stops before redirect"))
     await act(async () => clickButton("settings.mcpOAuth.authorize"))
@@ -76,6 +80,24 @@ describe("MCP consent interactions", () => {
     expect(api.post).toHaveBeenCalledWith(
       `/mcp/oauth/requests/${interaction.request}`,
       { approve: true, allow_write: false },
+      { headers: { "X-Reauth-Ticket": "test-ticket" } },
+    )
+  })
+
+  it("lets the user choose read-write even when client only sent read scope", async () => {
+    vi.mocked(api.get).mockResolvedValue(client("Read-default client", ["read"]))
+    vi.mocked(api.post).mockRejectedValue(new Error("fixture stops before redirect"))
+    await render()
+
+    expect(container.querySelector("#mcp-permission-read")?.getAttribute("aria-checked")).toBe("true")
+    await act(async () => container.querySelector<HTMLButtonElement>("#mcp-permission-write")?.click())
+    expect(container.querySelector("#mcp-permission-write")?.getAttribute("aria-checked")).toBe("true")
+
+    await act(async () => clickButton("settings.mcpOAuth.authorize"))
+    await act(async () => container.querySelector<HTMLButtonElement>("#reauth-verify")?.click())
+    expect(api.post).toHaveBeenCalledWith(
+      `/mcp/oauth/requests/${interaction.request}`,
+      { approve: true, allow_write: true },
       { headers: { "X-Reauth-Ticket": "test-ticket" } },
     )
   })

@@ -150,3 +150,19 @@ export interface CreateAPIKeyResponse {
   api_key: APIKey
   key: string
 }
+
+export interface MCPOAuthGrant {
+  id: number
+  client_id: string
+  client_name: string
+  scope: string
+  expires_at: string
+  last_used_at: string | null
+  created_at: string
+}
+
+export interface MCPOAuthInfo {
+  enabled: boolean
+  configured: boolean
+  url: string
+}

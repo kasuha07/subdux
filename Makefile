@@ -19,7 +19,7 @@ build: frontend
 dev:
 	@tmux kill-session -t subdux-dev 2>/dev/null || true
 	@tmux new-session -d -s subdux-dev \
-		'go run -ldflags="$(LDFLAGS)" ./cmd/server' \; \
+		'BIND_HOST=$${BIND_HOST:-127.0.0.1} go run -ldflags="$(LDFLAGS)" ./cmd/server' \; \
 		split-window -h -t subdux-dev -c '$(CURDIR)/web' \
 		'bun run dev' \; \
 		attach -t subdux-dev

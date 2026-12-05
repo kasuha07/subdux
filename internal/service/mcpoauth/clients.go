@@ -18,6 +18,7 @@ import (
 
 type ClientMetadata struct {
 	ClientID                          string   `json:"client_id,omitempty"`
+	ClientIDIssuedAt                  int64    `json:"client_id_issued_at,omitempty"`
 	ClientName                        string   `json:"client_name"`
 	RedirectURIs                      []string `json:"redirect_uris"`
 	GrantTypes                        []string `json:"grant_types,omitempty"`
@@ -27,7 +28,7 @@ type ClientMetadata struct {
 }
 
 func validateMetadata(m ClientMetadata) error {
-	if len(m.ClientName) > 120 || strings.IndexFunc(m.ClientName, unicode.IsControl) >= 0 || len(m.RedirectURIs) == 0 || len(m.RedirectURIs) > 10 {
+	if len(m.ClientName) > 120 || strings.IndexFunc(m.ClientName, unicode.IsControl) >= 0 || len(m.RedirectURIs) == 0 || len(m.RedirectURIs) > 20 {
 		return problem("invalid_client_metadata", "invalid client name or redirect URIs")
 	}
 	if (len(m.TokenEndpointAuthMethodsSupported) > 0 && !slices.Contains(m.TokenEndpointAuthMethodsSupported, "none")) || (len(m.TokenEndpointAuthMethodsSupported) == 0 && m.TokenEndpointAuthMethod != "" && m.TokenEndpointAuthMethod != "none") {
@@ -45,16 +46,88 @@ func validateMetadata(m ClientMetadata) error {
 	}
 	for _, raw := range m.RedirectURIs {
 		if !validRedirect(raw) {
-			return problem("invalid_redirect_uri", "redirect URIs must use HTTPS or HTTP loopback without credentials or fragments")
+			return problem("invalid_redirect_uri", "redirect URIs must use HTTPS, HTTP loopback, or a native private-use scheme without credentials or fragments")
 		}
 	}
 	return nil
 }
 
+var blockedCustomRedirectSchemes = map[string]struct{}{
+	"http":                 {},
+	"https":                {},
+	"javascript":           {},
+	"data":                 {},
+	"vbscript":             {},
+	"blob":                 {},
+	"file":                 {},
+	"about":                {},
+	"ftp":                  {},
+	"ftps":                 {},
+	"mailto":               {},
+	"tel":                  {},
+	"sms":                  {},
+	"ws":                   {},
+	"wss":                  {},
+	"view-source":          {},
+	"chrome":               {},
+	"edge":                 {},
+	"chrome-extension":     {},
+	"moz-extension":        {},
+	"safari-extension":     {},
+	"safari-web-extension": {},
+	"filesystem":           {},
+	"intent":               {},
+	"market":               {},
+	"itms":                 {},
+	"itms-apps":            {},
+}
+
+func isValidCustomRedirectScheme(scheme string) bool {
+	if len(scheme) < 2 || len(scheme) > 64 {
+		return false
+	}
+	if _, blocked := blockedCustomRedirectSchemes[scheme]; blocked {
+		return false
+	}
+	for i, c := range scheme {
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower {
+				return false
+			}
+			continue
+		}
+		if !isLower && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
 func validRedirect(raw string) bool {
+	if raw == "" || len(raw) > 2048 || strings.Contains(raw, "#") || strings.IndexFunc(raw, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return false
+	}
 	u, err := url.Parse(raw)
-	return err == nil && len(raw) <= 2048 && u.Host != "" && u.User == nil && !strings.Contains(raw, "#") && u.Opaque == "" &&
-		(u.Scheme == "https" || (u.Scheme == "http" && isLoopback(u.Hostname())))
+	if err != nil || u.User != nil || u.Opaque != "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return u.Host != ""
+	case "http":
+		return u.Host != "" && isLoopback(u.Hostname())
+	default:
+		if !isValidCustomRedirectScheme(scheme) {
+			return false
+		}
+		// RFC 8252 native custom schemes: either authority form (e.g.
+		// cursor://anysphere.cursor-mcp/oauth/callback, vscode://...) or
+		// reverse-DNS path form (e.g. com.example.app:/oauth/callback).
+		return u.Host != "" || (strings.Contains(scheme, ".") && strings.HasPrefix(u.Path, "/"))
+	}
 }
 
 func redirectMatches(registered, requested string) bool {
@@ -68,14 +141,16 @@ func redirectMatches(registered, requested string) bool {
 	b, _ := url.Parse(requested)
 	// RFC 8252 permits any port for native HTTP loopback redirects. Every
 	// other component (including host, encoded path and query) matches exactly.
-	if a == nil || a.Scheme != "http" || !isLoopback(a.Hostname()) || a.Hostname() != b.Hostname() {
+	if a == nil || !strings.EqualFold(a.Scheme, "http") || !strings.EqualFold(b.Scheme, "http") || !isLoopback(a.Hostname()) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
 		return false
 	}
+	a.Scheme = b.Scheme
 	a.Host = b.Host
 	return a.String() == b.String()
 }
 
 func (s *Service) Register(m ClientMetadata) (*ClientMetadata, error) {
+	m.ClientName = strings.TrimSpace(m.ClientName)
 	if err := validateMetadata(m); err != nil {
 		return nil, err
 	}
@@ -84,6 +159,7 @@ func (s *Service) Register(m ClientMetadata) (*ClientMetadata, error) {
 		return nil, err
 	}
 	m.ClientID = "sdx_client_" + id
+	m.ClientIDIssuedAt = time.Now().Unix()
 	if m.ClientName == "" {
 		m.ClientName = "MCP client"
 	}
