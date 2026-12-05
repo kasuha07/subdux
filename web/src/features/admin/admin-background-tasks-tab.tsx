@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next"
 import { useTranslation } from "react-i18next"
 import { AlertCircle, CheckCircle2, Clock, Loader2, RefreshCw } from "lucide-react"
 
@@ -30,7 +31,7 @@ function formatDateTime(value: string | null, locale: string): string {
   })
 }
 
-function formatInterval(seconds: number, t: (key: string, options?: Record<string, unknown>) => string): string {
+function formatInterval(seconds: number, t: TFunction): string {
   if (seconds <= 0) {
     return "—"
   }
@@ -46,7 +47,7 @@ function formatInterval(seconds: number, t: (key: string, options?: Record<strin
   return t("admin.backgroundTasks.intervalSeconds", { count: seconds })
 }
 
-function formatDuration(milliseconds: number, t: (key: string, options?: Record<string, unknown>) => string): string {
+function formatDuration(milliseconds: number, t: TFunction): string {
   if (milliseconds <= 0) {
     return "—"
   }

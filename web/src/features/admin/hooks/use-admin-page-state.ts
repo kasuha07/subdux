@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react"
+import type { TFunction } from "i18next"
 
 import { updateSiteTitle } from "@/hooks/useSiteSettings"
 import {
@@ -41,7 +42,7 @@ import {
 } from "./admin-settings-form"
 
 interface UseAdminPageStateOptions {
-  t: (key: string, options?: Record<string, unknown>) => string
+  t: TFunction
 }
 
 interface RestoreBackupResponse {
